@@ -1,0 +1,19 @@
+# 构建产物
+build/
+.gradle/
+.kotlin/
+
+# 临时与测试产物（不要部署）
+_staging/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# 本地覆盖
+local.properties
+
+# Engine binaries are supplied by the matching CNKD NEXT release.
+libs/Server-All*.jar
+libs/server-plugin-api-*.jar

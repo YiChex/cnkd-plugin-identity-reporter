@@ -1,0 +1,9 @@
+{
+  "name": "CNKD Identity Reporter",
+  "internalName": "identity.reporter",
+  "author": "CNKD",
+  "main": "cnkd.identity.IdentityReporterPlugin",
+  "description": "采集玩家联机身份（ID/名字/IP/国家）与对局记录，批量上报到指定网站。",
+  "version": "1.1.0",
+  "supportedVersions": ">= 1.0.0"
+}
