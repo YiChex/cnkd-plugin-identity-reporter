@@ -164,7 +164,35 @@ public final class DeliveryReliabilityTest {
             worker.interrupt();
             worker.join(2000);
             require(result.get()!=null && result.get().size()==1,"lost drained event on interrupt");
-            System.out.println("PASS delivery outage, replay identity, confirmation and shutdown handoff");
+            require(Reporter.idleWaitMs(0,false,50)==300000L,"unnecessary idle polling");
+            require(Reporter.idleWaitMs(1,true,5000)==5000L,"pending replay waits for player activity");
+            require(Reporter.idleWaitMs(30,true,60000)==10000L,"maintenance delayed");
+            require(Reporter.idleWaitMs(0,true,-100)==1L,"past deadline busy loop");
+            // An empty room with an existing file must resume without a fresh game event.
+            phase.set(3);
+            PluginConfig idle = new PluginConfig();
+            idle.endpoint=config.endpoint;
+            idle.serverId=config.serverId;
+            idle.token=config.token;
+            idle.autoRegister=false;
+            idle.banSyncEnabled=false;
+            idle.flushIntervalSeconds=5;
+            var idleHome=home.resolve("idle");
+            LocalBuffer waiting = new LocalBuffer(idleHome,1,log);
+            Payload stalled=new Uploader(idle,waiting,log).newPayload();
+            stalled.observations.add(new Payload.Observation());
+            waiting.append(stalled);
+            require(waiting.hasPending(),"fixture");
+            int beforeIdle=sent.size();
+            long started=System.nanoTime();
+            try(Reporter reporter=new Reporter(idle,idleHome,log)){
+                reporter.start();
+                while(waiting.hasPending()&&System.nanoTime()-started<12_000_000_000L) Thread.sleep(40);
+                require(!waiting.hasPending(),"empty room ignored pending replay");
+                require(System.nanoTime()-started>=4_900_000_000L,"replay interval ignored");
+                require(sent.size()==beforeIdle+1,"unexpected data in idle replay");
+            }
+            System.out.println("PASS delivery outage, replay identity, confirmation, idle replay and shutdown handoff");
         } finally {
             server.stop(0);
             try (var files=Files.walk(home)) {

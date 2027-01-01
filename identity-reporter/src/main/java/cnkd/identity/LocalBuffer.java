@@ -38,6 +38,16 @@ public final class LocalBuffer {
         }
     }
 
+    /** Worker-only scheduling hint. Do not sort or materialize the backlog on each wake. */
+    synchronized boolean hasPending() {
+        try (DirectoryStream<Path> paths = Files.newDirectoryStream(dir, PREFIX + "*" + SUFFIX)) {
+            return paths.iterator().hasNext();
+        } catch (IOException | java.nio.file.DirectoryIteratorException e) {
+            // Let the normal replay scan handle diagnostics and recovery.
+            return true;
+        }
+    }
+
     private long discarded;
     private boolean warned;
     private boolean scanWarned;

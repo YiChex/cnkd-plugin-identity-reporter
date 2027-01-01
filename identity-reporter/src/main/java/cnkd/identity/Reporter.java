@@ -105,7 +105,8 @@ public final class Reporter implements AutoCloseable {
     private Thread uploadThread;
     /** 封禁同步器（可选挂载）。见 {@link #attachBanSync}。 */
     private volatile BanListSync banSync;
-    private volatile long lastFlushAt = System.currentTimeMillis();
+    private volatile boolean pendingReplay;
+    private volatile long nextReplayMs;
     /** 上次 TTL 清理时间。仅上传线程读写，无需同步。 */
     private long lastMaintenanceAt = System.currentTimeMillis();
 
@@ -658,9 +659,21 @@ public final class Reporter implements AutoCloseable {
         return online <= BUSY_ONLINE_THRESHOLD ? IDLE_SMALL_MS : IDLE_BUSY_MS;
     }
 
-    /** 按当前在线人数取空闲等待上限。 */
+    private static long steadyMs() {
+        return java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime());
+    }
+
+    static long idleWaitMs(int online, boolean pending, long untilReplayMs) {
+        long idle = idleTimeoutForOnline(online);
+        return pending ? Math.min(idle, Math.max(1L, untilReplayMs)) : idle;
+    }
+
     private long nextIdleTimeoutMs() {
-        return idleTimeoutForOnline(sessions.activeCount());
+        return idleWaitMs(sessions.activeCount(), pendingReplay, nextReplayMs - steadyMs());
+    }
+
+    private void scheduleReplay(long intervalMs) {
+        nextReplayMs = steadyMs() + Math.max(intervalMs, uploader.backoffMillis());
     }
 
     /**
@@ -767,8 +780,11 @@ public final class Reporter implements AutoCloseable {
     }
 
     private void uploadLoop() {
-        long intervalMs = config.flushIntervalSeconds * 1000L;
+        long intervalMs = Math.max(1000L, config.flushIntervalSeconds * 1000L);
         long lingerMs = config.lingerMs;
+        boolean uploads = config.uploadEnabled && !config.endpoint.isEmpty();
+        scheduleReplay(intervalMs);
+        pendingReplay = uploads && buffer.hasPending();
         while (running.get()) {
             try {
                 // 等一批数据：空闲时最多等 idleTimeoutMs（自适应），
@@ -785,16 +801,25 @@ public final class Reporter implements AutoCloseable {
                         for (Payload part : uploader.splitByPlatformLimits(payload)) buffer.append(part);
                         break;
                     }
-                    uploader.send(payload);
+                    if (!uploader.send(payload) && uploads && !pendingReplay) {
+                        // Do not immediately resubmit the same failed live request.
+                        scheduleReplay(intervalMs);
+                        pendingReplay = buffer.hasPending();
+                    }
                 }
                 if (!running.get()) break;
 
                 long now = System.currentTimeMillis();
 
-                // 到周期也做一次补传（与「有没有新数据」无关）
-                if (now - lastFlushAt >= intervalMs) {
-                    lastFlushAt = now;
-                    uploader.replayPending(5);
+                // A pending batch gets its own deadline, including when nobody is
+                // online. Successful live sends never postpone an existing deadline.
+                if (uploads && steadyMs() >= nextReplayMs) {
+                    try {
+                        uploader.replayPending(5);
+                    } finally {
+                        scheduleReplay(intervalMs);
+                        pendingReplay = buffer.hasPending();
+                    }
                 }
 
                 // TTL 清理：独立于 batch 是否为空，按 5 分钟节流
