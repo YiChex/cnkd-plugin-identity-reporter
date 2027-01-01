@@ -14,6 +14,66 @@ public final class DeliveryReliabilityTest {
         if (!ok) throw new AssertionError(message);
     }
 
+    private static Payload.Observation sessionEvent(String type, String id, String sid, String quality) {
+        Payload.Observation event = new Payload.Observation();
+        event.eventType = type;
+        event.connectHexId = id;
+        event.sessionId = sid;
+        event.identityQuality = quality;
+        event.name = "same";
+        return event;
+    }
+    private static Payload mixedSessions(Payload p) {
+        p.observations.add(sessionEvent("join", "AB", "s1", "weak"));
+        p.observations.add(sessionEvent("join", "CD", "s2", "strong"));
+        p.observations.add(sessionEvent("leave", "CD", "s2", "strong"));
+        p.observations.add(sessionEvent("leave", "AB", "s3", "strong"));
+        p.observations.add(sessionEvent("leave", "CD", "s1", "strong"));
+        p.observations.add(sessionEvent("join", "AB", "s1", "strong"));
+        p.observations.add(sessionEvent("leave", "ab", "s1", "strong"));
+        p.observations.add(sessionEvent("leave", "AB", null, "weak"));
+        p.observations.add(sessionEvent("leave", "AB", "s4", "strong"));
+        p.observations.add(sessionEvent("join", "AB", "s4", "weak"));
+        p.observations.add(sessionEvent("leave", "AB", "s4", "invalid"));
+        return p;
+    }
+    private static void sessionQuality(java.nio.file.Path home, PluginConfig config, LogSink log,
+            AtomicInteger phase, Set<String> sent) throws Exception {
+        LocalBuffer buffer = new LocalBuffer(home,4,log);
+        Uploader uploader = new Uploader(config,buffer,log);
+        var gson = new com.google.gson.Gson();
+        Payload p = mixedSessions(uploader.newPayload());
+        String original = gson.toJson(p);
+        JsonObject expected = JsonParser.parseString(original).getAsJsonObject();
+        expected.getAsJsonArray("observations").get(5).getAsJsonObject().addProperty("identityQuality","weak");
+        expected.getAsJsonArray("observations").get(6).getAsJsonObject().addProperty("identityQuality","weak");
+        phase.set(1);
+        sent.clear();
+        require(!uploader.send(p) && buffer.hasPending(), "missing staged pair");
+        require(original.equals(gson.toJson(p)), "mutated caller's events");
+        require(sent.equals(Set.of(gson.toJson(expected))), "wrong session quality in new batch");
+        phase.set(9);
+        uploader.replayPending(1);
+        require(sent.size()==1 && !buffer.hasPending(), "retry changed session bytes");
+
+        String previous = gson.toJson(mixedSessions(uploader.newPayload()));
+        buffer.stage(previous);
+        uploader.replayPending(1);
+        require(sent.contains(previous) && !buffer.hasPending(), "rewrote historical leave quality");
+
+        Payload many = uploader.newPayload();
+        for (int i=0; i<999; i++) many.observations.add(new Payload.Observation());
+        many.observations.add(sessionEvent("join","AB","sid","weak"));
+        many.observations.add(sessionEvent("leave","AB","sid","strong"));
+        sent.clear();
+        require(uploader.send(many) && sent.size()==2, "expected split at observation limit");
+        for (String raw : sent) {
+            var rows = JsonParser.parseString(raw).getAsJsonObject().getAsJsonArray("observations");
+            if (rows.size()==1) require("strong".equals(rows.get(0).getAsJsonObject().get("identityQuality").getAsString()),
+                "a join in another batch affected leave quality");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         var home = Files.createTempDirectory("reporter-delivery-");
         var server = HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
@@ -38,6 +98,7 @@ public final class DeliveryReliabilityTest {
                 result="{\"ok\":true,\"data\":{\"status\":\"partial\",\"received\":1,\"skipped\":2,\"batchId\":\""+id+
                     "\",\"skippedItems\":[],\"skippedRanges\":[{\"stream\":\"observations\",\"start\":"+start+",\"count\":2}]}}";
             }
+            if (phase.get()==9) result=result.replace("\"received\":1", "\"received\":"+batch.getAsJsonArray("observations").size());
             byte[] data = result.getBytes(StandardCharsets.UTF_8);
             exchange.sendResponseHeaders(phase.get()==1 ? 503 : 200,data.length);
             try (var reply = exchange.getResponseBody()) { reply.write(data); }
@@ -192,6 +253,8 @@ public final class DeliveryReliabilityTest {
                 require(System.nanoTime()-started>=4_900_000_000L,"replay interval ignored");
                 require(sent.size()==beforeIdle+1,"unexpected data in idle replay");
             }
+            sessionQuality(home.resolve("quality"),config,log,phase,sent);
+            System.out.println("PASS same-batch session quality, split boundaries and replay");
             System.out.println("PASS delivery outage, replay identity, confirmation, idle replay and shutdown handoff");
         } finally {
             server.stop(0);

@@ -440,7 +440,7 @@ public final class Uploader {
         }
         if (!config.uploadEnabled || config.endpoint.isEmpty()) {
             // 未配置上报：仅落盘，保留数据
-            return buffer.stage(GSON.toJson(payload)) != null;
+            return saveNew(payload) != null;
         }
 
         // ★ 按平台上限切分（见 splitByPlatformLimits 的说明）。
@@ -453,7 +453,7 @@ public final class Uploader {
         List<Payload> parts = splitByPlatformLimits(payload);
         boolean allOk = true;
         for (Payload part : parts) {
-            if (!allOk) buffer.append(part);
+            if (!allOk) saveNew(part);
             else allOk = sendOne(part);
         }
         return allOk;
@@ -526,9 +526,14 @@ public final class Uploader {
         return out;
     }
 
+    /** Fresh, already split payloads only. Historical wire bodies go directly to replay. */
+    Path saveNew(Payload part) {
+        return buffer.stage(part.encodeNewBatch(GSON));
+    }
+
     /** Stage before the first request, including the active network call at shutdown. */
     private boolean sendOne(Payload payload) {
-        String body = GSON.toJson(payload);
+        String body = payload.encodeNewBatch(GSON);
         Path staged = buffer.stage(body);
         if (staged == null) {
             recordFailure("local buffer");

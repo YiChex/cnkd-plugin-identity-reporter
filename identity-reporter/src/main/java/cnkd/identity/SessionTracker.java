@@ -145,7 +145,7 @@ public final class SessionTracker {
         // 而不是让整条记录丢失。
         o.durationMs = Math.max(0, at - s.joinedAt);
         o.identitySource = "client-declared";
-        o.identityQuality = "strong";   // 有完整会话，质量不低于 weak
+        o.identityQuality = "strong";   // 同批弱入服的离服声明在首次序列化时沿用 weak
         o.ipStability = "unknown";      // 离服不产生新的 IP 变化判断
         o.seenCount = 1;
         o.lastSeenAt = at;

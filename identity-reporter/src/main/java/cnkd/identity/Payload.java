@@ -1,7 +1,11 @@
 package cnkd.identity;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * 上报载荷。一次批量 = 若干身份观测 + 若干对局记录。
@@ -275,6 +279,31 @@ public final class Payload {
     public long sentAt;
     public final List<Observation> observations = new ArrayList<>();
     public final List<Match> matches = new ArrayList<>();
+
+    /**
+     * A repeated join or a leave in the same request adds no prior history
+     * for a weak join. Work on a wire copy so a split can reconsider
+     * each part independently. Replays always use the bytes saved previously.
+     */
+    String encodeNewBatch(Gson gson) {
+        if (observations.size() < 2) return gson.toJson(this);
+        Map<String, String> weakJoins = new HashMap<>();
+        JsonObject body = null;
+        for (int i = 0; i < observations.size(); i++) {
+            Observation event = observations.get(i);
+            if (event == null || event.sessionId == null || event.sessionId.isBlank()
+                    || IdentityQualityTracker.isInvalidId(event.connectHexId)) continue;
+            if ("join".equals(event.eventType) && "weak".equals(event.identityQuality)) {
+                weakJoins.putIfAbsent(event.sessionId, event.connectHexId.trim());
+            } else if (("join".equals(event.eventType) || "leave".equals(event.eventType))
+                    && "strong".equals(event.identityQuality)
+                    && event.connectHexId.trim().equalsIgnoreCase(weakJoins.get(event.sessionId))) {
+                if (body == null) body = gson.toJsonTree(this).getAsJsonObject();
+                body.getAsJsonArray("observations").get(i).getAsJsonObject().addProperty("identityQuality", "weak");
+            }
+        }
+        return body == null ? gson.toJson(this) : gson.toJson(body);
+    }
 
     public int totalRecords() {
         int n = observations.size();

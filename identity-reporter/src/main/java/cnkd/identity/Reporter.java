@@ -614,7 +614,7 @@ public final class Reporter implements AutoCloseable {
                 //     否则两条路径会漂移 —— 这正是本缺陷的成因）。
                 java.util.List<Payload> parts = uploader.splitByPlatformLimits(p);
                 for (Payload part : parts) {
-                    buffer.append(part);
+                    uploader.saveNew(part);
                 }
                 log.info("停服：已将剩余 " + rest.size() + " 条数据落盘"
                     + (parts.size() > 1
@@ -798,7 +798,7 @@ public final class Reporter implements AutoCloseable {
                     if (!running.get() || Thread.currentThread().isInterrupted()) {
                         // Clear interrupt before NIO, then hand off already-dequeued items locally.
                         Thread.interrupted();
-                        for (Payload part : uploader.splitByPlatformLimits(payload)) buffer.append(part);
+                        for (Payload part : uploader.splitByPlatformLimits(payload)) uploader.saveNew(part);
                         break;
                     }
                     if (!uploader.send(payload) && uploads && !pendingReplay) {
