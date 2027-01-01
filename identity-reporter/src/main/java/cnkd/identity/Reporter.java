@@ -310,7 +310,10 @@ public final class Reporter implements AutoCloseable {
      * 都得造一个引擎替身。做成可选挂载后，未挂载即「无封禁同步」，
      * 既有测试与自测程序完全不受影响。
      */
+    private final java.util.concurrent.CountDownLatch shutdown = new java.util.concurrent.CountDownLatch(1);
+
     public void attachBanSync(BanListSync banSync) {
+        if (banSync != null) banSync.notice = uploader.notice;
         this.banSync = banSync;
     }
 
@@ -572,11 +575,13 @@ public final class Reporter implements AutoCloseable {
 
     @Override
     public void close() {
+        // Avoid interrupting a file commit. The active batch is staged before network I/O.
         if (!running.compareAndSet(true, false)) {
             return;
         }
         if (uploadThread != null) {
-            uploadThread.interrupt();
+            queue.stopWaiting();
+            shutdown.countDown();
             try {
                 uploadThread.join(3000);
             } catch (InterruptedException e) {
@@ -770,6 +775,19 @@ public final class Reporter implements AutoCloseable {
                 // 首条到达后再等 lingerMs 攒批。
                 long idleTimeoutMs = nextIdleTimeoutMs();
                 EventQueue.Batch batch = queue.poll(config.batchSize, idleTimeoutMs, lingerMs);
+                if (!batch.isEmpty()) {
+                    Payload payload = uploader.newPayload();
+                    payload.observations.addAll(batch.observations);
+                    payload.matches.addAll(batch.matches);
+                    if (!running.get() || Thread.currentThread().isInterrupted()) {
+                        // Clear interrupt before NIO, then hand off already-dequeued items locally.
+                        Thread.interrupted();
+                        for (Payload part : uploader.splitByPlatformLimits(payload)) buffer.append(part);
+                        break;
+                    }
+                    uploader.send(payload);
+                }
+                if (!running.get()) break;
 
                 long now = System.currentTimeMillis();
 
@@ -791,16 +809,10 @@ public final class Reporter implements AutoCloseable {
                     continue;
                 }
 
-                // 组装并上报
-                Payload payload = uploader.newPayload();
-                payload.observations.addAll(batch.observations);
-                payload.matches.addAll(batch.matches);
-                uploader.send(payload);
-
                 // 失败退避
                 long backoff = uploader.backoffMillis();
                 if (backoff > 0) {
-                    Thread.sleep(Math.min(backoff, intervalMs));
+                    shutdown.await(Math.min(backoff, intervalMs), java.util.concurrent.TimeUnit.MILLISECONDS);
                 }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
@@ -809,7 +821,7 @@ public final class Reporter implements AutoCloseable {
                 // 上报循环任何异常都不能退出
                 log.error("上报循环异常（将继续运行）", t);
                 try {
-                    Thread.sleep(5000);
+                    shutdown.await(5000, java.util.concurrent.TimeUnit.MILLISECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                     break;
@@ -826,6 +838,9 @@ public final class Reporter implements AutoCloseable {
         return "队列：观测 " + queue.observationDepth() + " / 对局 " + queue.matchDepth()
             + "；累计接受 观测 " + queue.acceptedObservations() + " / 对局 " + queue.acceptedMatches()
             + "；丢弃 观测 " + queue.droppedObservations() + " / 对局 " + queue.droppedMatches()
+            + "；缓存丢弃批次 " + buffer.discardedBatches()
+            + "；缓存异常行 " + uploader.malformedLines()
+            + "；本次启动转复核条目 " + uploader.reviewItems()
             + "；名字映射 " + nameIndex.size()
             + "；身份状态 " + quality.trackedCount()
             + "（去重 " + quality.foldedCount() + "）"

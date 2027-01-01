@@ -381,6 +381,8 @@ public final class HttpBanSource implements BanListSource {
             }
             String body = readBody(conn.getInputStream());
             BanList list = parseList(body);
+            if (list.isUnchanged() && (known == null || !known.equals(list.version())))
+                throw new IllegalStateException("未确认该名单版本");
             lastList = list;
             lastVersion = list.version();
 
@@ -429,29 +431,42 @@ public final class HttpBanSource implements BanListSource {
 
         // 形态 1：平台统一信封 {ok, data, requestId}
         // 解包后仍按形态 2/3 处理 data
-        if (obj.has("data") && obj.get("data").isJsonObject() && obj.has("ok")) {
-            JsonElement okEl = obj.get("ok");
-            if (okEl != null && okEl.isJsonPrimitive() && !okEl.getAsBoolean()) {
-                // ok=false 但 HTTP 2xx：契约异常，必须报错而不是当成空名单
-                throw new IllegalStateException("封禁名单接口返回 ok=false："
-                    + (obj.has("error") ? obj.get("error").toString() : "无错误详情"));
-            }
+        if (obj.has("ok") || obj.has("data")) {
+            if (!obj.has("ok") || !obj.get("ok").isJsonPrimitive() ||
+                !obj.getAsJsonPrimitive("ok").isBoolean() || !obj.get("ok").getAsBoolean()
+                || !obj.has("data") || !obj.get("data").isJsonObject())
+                throw new IllegalStateException("封禁名单响应信封不完整");
             obj = obj.getAsJsonObject("data");
         }
-
+        if (obj.has("serverKey") && (auth == null || auth.mode() == cnkd.identity.tofu.AuthStrategy.Mode.HMAC)
+            && config.serverId != null && !config.serverId.isBlank()
+            && !config.serverId.equals(obj.get("serverKey").getAsString()))
+            throw new IllegalStateException("名单不属于当前服务器");
+        if (obj.has("unchanged") && (!obj.get("unchanged").isJsonPrimitive()
+            || !obj.getAsJsonPrimitive("unchanged").isBoolean()))
+            throw new IllegalStateException("名单版本标记无效");
         String version = optString(obj, "version");
 
         // 形态 1b：unchanged=true —— 平台不回数组，表示「版本未变」
         if (obj.has("unchanged") && !obj.get("unchanged").isJsonNull()
             && obj.get("unchanged").getAsBoolean()) {
+            if (version == null || version.isBlank() || obj.has("exact") || obj.has("segment") || obj.has("ips"))
+                throw new IllegalStateException("未变更的名单响应存在矛盾");
             return BanList.unchanged(version);
         }
 
         // 形态 1a：exact / segment 两个数组（平台正式契约）
         boolean hasExact = obj.has("exact") && obj.get("exact").isJsonArray();
         boolean hasSegment = obj.has("segment") && obj.get("segment").isJsonArray();
-        if (hasExact || hasSegment) {
-            return fromExactSegment(obj, version, hasExact, hasSegment);
+        if (obj.has("exact") || obj.has("segment")) {
+            if (!hasExact || !hasSegment) throw new IllegalStateException("封禁名单不完整");
+            BanList list = fromExactSegment(obj, version);
+            int entries = obj.getAsJsonArray("exact").size() + obj.getAsJsonArray("segment").size();
+            if (list.size() != entries || (obj.has("totalCount") &&
+                (!obj.getAsJsonPrimitive("totalCount").isNumber()
+                || !Integer.toString(entries).equals(obj.get("totalCount").getAsString()))))
+                throw new IllegalStateException("封禁名单条数不符");
+            return list;
         }
 
         // 形态 3b：早期简化契约 {version, ips:[...]}
@@ -478,34 +493,33 @@ public final class HttpBanSource implements BanListSource {
     }
 
     /** 平台正式契约：exact 与 segment 分开。 */
-    private static BanList fromExactSegment(JsonObject obj, String version,
-                                            boolean hasExact, boolean hasSegment) {
-        Set<String> exact = new HashSet<>();
-        Set<String> segment = new HashSet<>();
-
-        if (hasExact) {
-            for (String s : toStringList(obj.getAsJsonArray("exact"))) {
-                String n = BanList.stripSuffix(BanList.normalize(s));
-                if (n != null && !n.isEmpty()) {
-                    // 平台已保证 exact 是精确 IP；若带 /24 后缀则说明契约异常，
-                    // 此时按后缀归入 segment（宁可保守也不误塞进精确列表）
-                    if (BanList.hasSuffix(BanList.normalize(s))) {
-                        segment.add(n);
-                    } else {
-                        exact.add(n);
-                    }
-                }
-            }
-        }
-        if (hasSegment) {
-            for (String s : toStringList(obj.getAsJsonArray("segment"))) {
-                String n = BanList.stripSuffix(BanList.normalize(s));
-                if (n != null && !n.isEmpty()) {
-                    segment.add(n);
-                }
-            }
-        }
+    private static BanList fromExactSegment(JsonObject obj, String version) {
+        Set<String> exact = new HashSet<>(), segment = new HashSet<>();
+        for (String item : toStringList(obj.getAsJsonArray("exact")))
+            exact.add(target(item,false));
+        for (String item : toStringList(obj.getAsJsonArray("segment")))
+            segment.add(target(item,true));
         return BanList.of(exact, segment, version);
+    }
+
+    /** Validate literal addresses locally. Never broaden an exact rule to an entire segment. */
+    private static String target(String item, boolean segment) {
+        String value = BanList.normalize(item);
+        if (value == null || (!segment && BanList.hasSuffix(value)))
+            throw new IllegalStateException("名单粒度无效");
+        if (segment) value = BanList.stripSuffix(value);
+        if (!segment && value.indexOf(':') >= 0 && value.matches("[0-9a-f:.]{2,45}")) {
+            // URI parses a bracketed literal without resolving a host.
+            if (java.net.URI.create("http://["+value+"]/").getHost()!=null) return value;
+        }
+        String[] parts = value.split("\\.",-1);
+        if (parts.length != 4 || (segment && !"0".equals(parts[3])))
+            throw new IllegalStateException("名单地址无效");
+        for (String part : parts) {
+            if (!part.matches("0|[1-9][0-9]{0,2}") || Integer.parseInt(part)>255)
+                throw new IllegalStateException("名单地址超出范围");
+        }
+        return value;
     }
 
     /**
@@ -518,14 +532,9 @@ public final class HttpBanSource implements BanListSource {
         Set<String> segment = new HashSet<>();
         for (String s : toStringList(arr)) {
             String norm = BanList.normalize(s);
-            if (norm == null) {
-                continue;
-            }
-            if (BanList.hasSuffix(norm)) {
-                segment.add(BanList.stripSuffix(norm));
-            } else {
-                exact.add(norm);
-            }
+            boolean isSegment = BanList.hasSuffix(norm);
+            if (!(isSegment ? segment : exact).add(target(s,isSegment)))
+                throw new IllegalStateException("名单条目重复");
         }
         return BanList.of(exact, segment, version);
     }
@@ -559,9 +568,9 @@ public final class HttpBanSource implements BanListSource {
     private static List<String> toStringList(JsonArray arr) {
         List<String> out = new ArrayList<>(arr.size());
         for (JsonElement e : arr) {
-            if (e != null && !e.isJsonNull()) {
-                out.add(e.getAsString());
-            }
+            if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isString() || e.getAsString().isBlank())
+                throw new IllegalStateException("非法名单条目");
+            out.add(e.getAsString());
         }
         return out;
     }

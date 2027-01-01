@@ -62,9 +62,20 @@ import java.util.Set;
 public class EngineBanBridge implements BanEngine, IdleGate {
 
     private final LogSink log;
+    // Only records inserted by this process may be removed from the runtime list.
+    private final Set<String> insertedExact = new HashSet<>();
+    private final Set<String> insertedSegments = new HashSet<>();
 
     public EngineBanBridge(LogSink log) {
         this.log = log;
+    }
+
+    @Override
+    public Set<String> missingManaged(Set<String> expected) {
+        Administration admin = admin();
+        if (admin == null) throw new IllegalStateException("引擎未就绪");
+        return BanEngine.findMissing(expected, admin.getBannedIPs(), admin.bannedIP24,
+            insertedExact, insertedSegments, EngineBanBridge::toEngineSegment);
     }
 
     /**
@@ -130,13 +141,13 @@ public class EngineBanBridge implements BanEngine, IdleGate {
     @Override
     public boolean banIp(String ip) {
         Administration admin = admin();
-        return admin != null && admin.banIp(ip);
+        return admin != null && banIpBulk(java.util.Collections.singleton(ip)).contains(ip);
     }
 
     @Override
     public boolean unbanIp(String ip) {
         Administration admin = admin();
-        return admin != null && admin.unbanIp(ip);
+        return admin != null && release(admin.getBannedIPs(), insertedExact, ip, false);
     }
 
     @Override
@@ -147,7 +158,7 @@ public class EngineBanBridge implements BanEngine, IdleGate {
         }
         // ⚠️ 必须转成引擎原生格式 —— 见 toEngineSegments 的说明
         String native24 = toEngineSegment(ip24);
-        return native24 != null && admin.banIp24(native24);
+        return native24 != null && banIp24Bulk(java.util.Collections.singleton(ip24)).contains(ip24);
     }
 
     @Override
@@ -158,7 +169,29 @@ public class EngineBanBridge implements BanEngine, IdleGate {
         }
         // 解封同样要用原生格式，否则删不掉（列表里存的是 [IPV4]-<long>）
         String native24 = toEngineSegment(ip24);
-        return native24 != null && admin.unbanIp24(native24);
+        return native24 != null && release(admin.bannedIP24, insertedSegments, native24, true);
+    }
+
+    private boolean release(Seq<String> target, Set<String> owned, String key, boolean segment) {
+        if (!owned.contains(key)) return true;
+        try {
+            // A local decision can be made *after* the plugin inserted the address.
+            var persistent = Data.INSTANCE.getConfigPersistentAccess();
+            if (!(segment ? persistent.getBannedIP24() : persistent.getBannedIPs()).contains(key))
+                target.remove(key);
+            owned.remove(key);
+            return true;
+        } catch (LinkageError | RuntimeException unavailable) {
+            // Older hosts lack ownership information. Never delete an ambiguous local decision.
+            return false;
+        }
+    }
+
+    private void insertMissing(Seq<String> target, Set<String> owned, Set<String> wanted) {
+        Set<String> missing = new HashSet<>(wanted);
+        for (String existing : target) missing.remove(existing);
+        target.addAll(missing);
+        owned.addAll(missing);
     }
 
     /**
@@ -200,7 +233,7 @@ public class EngineBanBridge implements BanEngine, IdleGate {
                 + "批量封禁 " + ips.size() + " 条精确 IP **未写入**（下轮重试）");
             return java.util.Collections.emptySet();
         }
-        target.addAll(ips);
+        insertMissing(target, insertedExact, ips);
         // 写入成功 → 返回全部入参（引擎的 addAll 不会部分失败）
         return new HashSet<>(ips);
     }
@@ -255,7 +288,7 @@ public class EngineBanBridge implements BanEngine, IdleGate {
         }
 
         if (!convertedNative.isEmpty()) {
-            target.addAll(convertedNative);
+            insertMissing(target, insertedSegments, convertedNative);
         }
         if (!failed.isEmpty()) {
             // ★ 必须告警：这些段**没有**写进引擎，且不会被记入 managed（下轮重试）。

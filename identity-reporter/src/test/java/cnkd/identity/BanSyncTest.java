@@ -44,6 +44,7 @@ public final class BanSyncTest {
         testUnbanRemovesFromEngineAndMirror();
         testManagedDoesNotTouchOperatorBans();
         testVersionUnchangedSkipsEverything();
+        testReloadWhileCloudUnchanged();
         testStaleVersionWithChangedContentStillApplies();
 
         // D. 容量红线
@@ -497,6 +498,40 @@ public final class BanSyncTest {
     }
 
     /** 规范化：大小写、空白、注释、/24 标记。 */
+    private static void testReloadWhileCloudUnchanged() {
+        String a = "192.0.2.21", b = "198.51.100.0";
+        FakeEngine engine = new FakeEngine();
+        BanListSource source = new BanListSource() {
+            public List<String> fetch() { throw new AssertionError(); }
+            public BanList fetchList() { return BanList.unchanged("1"); }
+        };
+        BanListSync sync = newSync(new FakeGate(true), source, engine);
+        check("未取得完整名单不能接受无变化", !sync.syncNow());
+        BanList full = BanList.of(Set.of(a), Set.of(b), "1");
+        check("初次写入", sync.applyList(full));
+        engine.segment.clear();
+        int writes = engine.writeCount;
+        check("重载后同版本仅补回缺少的段", sync.syncNow() && engine.writeCount == writes + 1
+            && engine.segment.contains(b) && engine.exact.contains(a));
+        engine.exact.clear();
+        engine.bulkFails = true;
+        check("恢复引擎失败不能报同版成功", !sync.syncNow() && !sync.managedSnapshot().contains(a)
+            && sync.snapshot().contains(a));
+        engine.bulkFails = false;
+        check("重试完整内容成功", sync.applyList(full) && engine.exact.contains(a));
+        engine.exact.clear();
+        check("完整响应也应修复", sync.applyList(full) && engine.exact.contains(a));
+        engine.segment.clear();
+        check("旧格式同版也应修复", sync.apply(ips(a,b+"/24"),"1") && engine.segment.contains(b));
+        check("错版本不能清空", !sync.applyList(BanList.unchanged("2")) && sync.size() == 2);
+        PluginConfig config = new PluginConfig();
+        config.banApplyToEngine = false;
+        BanListSync observer = new BanListSync(config,quietLog(),new CallbackErrorLog(quietLog(),"测试"),
+            source,engine,new FakeGate(true));
+        engine.exact.clear();
+        check("仅观察模式不触碰引擎", observer.applyList(full) && observer.syncNow() && engine.exact.isEmpty());
+    }
+
     private static void testNormalization() {
         check("大写转小写", "1.2.3.4".equals(BanListSync.normalizeEntry("1.2.3.4".toUpperCase())));
         check("去首尾空白", "1.2.3.4".equals(BanListSync.normalizeEntry("  1.2.3.4  ")));
@@ -574,6 +609,9 @@ public final class BanSyncTest {
         /** 记录每次 bulk 调用的入参，便于断言「重试时带了哪些条目」。 */
         final java.util.List<Set<String>> bulkCalls = new java.util.ArrayList<>();
 
+        @Override public Set<String> missingManaged(Set<String> expected) {
+            return BanEngine.findMissing(expected,exact,segment,new HashSet<>(),new HashSet<>(),s -> s);
+        }
         @Override public boolean isBanned(String ip, String ip24) {
             return exact.contains(ip) || segment.contains(ip24);
         }

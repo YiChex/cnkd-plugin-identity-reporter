@@ -119,9 +119,11 @@ public final class BanListSync {
     private long urgentRequests = 0L;
     private volatile int lastAppliedCount = 0;
 
+    ServiceNotice notice;
     public BanListSync(PluginConfig config, LogSink log, CallbackErrorLog errors,
                        BanSource source, BanEngine engine, IdleGate idleGate) {
         this.config = config;
+        this.notice = new ServiceNotice(config,log);
         this.log = log;
         this.errors = errors;
         this.source = source;
@@ -359,12 +361,12 @@ public final class BanListSync {
         } catch (Throwable t) {
             failureCount++;
             // 走降频器：这条路径虽在同步线程上，但失败可能高频重试
-            errors.error("拉取云端封禁名单失败（保留现有名单不变）", t);
+            notice.failed("rules");
             return false;
         }
         if (raw == null) {
             failureCount++;
-            errors.error("拉取云端封禁名单返回 null（保留现有名单不变）", null);
+            notice.failed("rules");
             return false;
         }
 
@@ -394,29 +396,25 @@ public final class BanListSync {
             list = full.fetchList();
         } catch (Throwable t) {
             failureCount++;
-            errors.error("拉取云端封禁名单失败（保留现有名单不变）", t);
+            notice.failed("rules");
             return false;
         }
         if (list == null) {
             failureCount++;
-            errors.error("拉取云端封禁名单返回 null（保留现有名单不变）", null);
+            notice.failed("rules");
             return false;
         }
 
         // ★ unchanged=true：平台明确告知「版本未变」，且**没回数组**。
         //   此时必须整次跳过 —— 不能把「没回数组」当成「名单为空」
         //   （那会误删全部封禁），也不能更新 managed（会让 diff 基准漂移）。
-        if (list.isUnchanged()) {
-            skippedSameVersion++;
-            lastSuccessAt = System.currentTimeMillis();
-            if (list.version() != null) {
-                this.appliedVersion = list.version();
-                publishKnownVersion(list.version());
-            }
-            return true;
+        boolean accepted = applyList(list) && managed.equals(banned);
+        if (accepted) notice.success("rules");
+        else {
+            publishKnownVersion(null);
+            notice.failed("rules");
         }
-
-        return applyList(list);
+        return accepted;
     }
 
     /**
@@ -439,6 +437,24 @@ public final class BanListSync {
     public boolean applyList(BanList list) {
         long now = System.currentTimeMillis();
         String version = list.version();
+        if (list.isUnchanged()) {
+            // A version-only response never means an empty list. The engine may
+            // have reloaded its local configuration since the last full response.
+            if (appliedVersion == null || !appliedVersion.equals(version)) {
+                publishKnownVersion(null);
+                failureCount++;
+                return false;
+            }
+            if (!refreshManaged()) return false;
+            if (managed.equals(banned)) {
+                skippedSameVersion++;
+                lastSuccessAt = now;
+                return true;
+            }
+            Set<String> exact = new HashSet<>(), segments = new HashSet<>();
+            split(banned, exact, segments);
+            list = BanList.of(exact, segments, appliedVersion);
+        } else if (!refreshManaged()) return false;
 
         // ---- version 短路：未变则连 bulk 都不做 ----
         //
@@ -460,14 +476,12 @@ public final class BanListSync {
             //   那等于把 S-1 的「永不重试」从另一条路又实现了一遍。
             //
             //   ⇒ 只有「云端内容已全部在引擎里」时才允许短路。
-            if (managed.containsAll(combined)) {
+            if (managed.equals(combined)) {
                 skippedSameVersion++;
                 lastSuccessAt = now;
                 return true;
             }
-            log.warn("云端名单未变，但本地 managed 中缺少 "
-                + (combined.size() - countCovered(combined)) + " 条"
-                + "（上轮未成功写入引擎）→ **跳过短路，强制重试写入**");
+            // Missing engine records are repaired below without a per-sync warning.
         }
 
         // ---- ★ 容量红线：exact 与 segment 分别校验 ----
@@ -476,9 +490,9 @@ public final class BanListSync {
         // 段封禁的爆炸半径是 256 倍（平台注释写明），所以它的配额故意更低
         // （默认 200 vs 10000）。混在一起校验会让 segment 挤占 exact 的额度，
         // 反过来则会让 exact 突破自己的红线。
-        if (list.exact().size() > config.banMaxEntries) {
+        if (list.size() > config.banMaxEntries) {
             rejectedLoads++;
-            log.warn("云端精确封禁 " + list.exact().size() + " 条 > 上限 "
+            log.warn("云端名单合计 " + list.size() + " 条 > 上限 "
                 + config.banMaxEntries + " 条，已拒绝整批加载（现有名单保持 "
                 + banned.size() + " 条不变）。引擎每次建连都会线性扫描该名单，"
                 + "规模直接决定进服延迟，请收紧云端名单或调高 banMaxEntries。");
@@ -530,7 +544,7 @@ public final class BanListSync {
         this.lastSuccessAt = now;
         this.successCount++;
         // 回填版本，让下次拉取能命中平台短路（省 ~150KB 传输）
-        publishKnownVersion(version);
+        publishKnownVersion(managedAfterEngine.equals(combined) ? version : null);
         // ★ 日志必须如实反映**引擎实际写入量**，而不是「云端有多少条」。
         //   修复前无条件打印「已同步 N 条」—— 那正是「假装成功」的一部分。
         boolean allInEngine = managedAfterEngine.containsAll(combined);
@@ -556,6 +570,7 @@ public final class BanListSync {
         long now = System.currentTimeMillis();
 
         // ---- 规范化 + 去重（先算出来，version 短路也要用它）----
+        if (!refreshManaged()) return false;
         Set<String> incoming = new HashSet<>(Math.max(16, raw.size() * 2));
         for (String item : raw) {
             String norm = normalizeEntry(item);
@@ -577,7 +592,7 @@ public final class BanListSync {
         // 且没有任何报错）。因此再加一道内容指纹：version 与内容都一致才跳过。
         // 指纹是 O(n) 纯 CPU，不产生引擎写入，所以短路省下的引擎写入仍然省下了。
         if (version != null && version.equals(appliedVersion)
-            && fingerprint(incoming) == appliedFingerprint) {
+            && fingerprint(incoming) == appliedFingerprint && managed.equals(incoming)) {
             skippedSameVersion++;
             lastSuccessAt = now;
             return true;
@@ -595,9 +610,9 @@ public final class BanListSync {
         Set<String> segmentIn = new HashSet<>();
         split(incoming, exactIn, segmentIn);
 
-        if (exactIn.size() > config.banMaxEntries) {
+        if (incoming.size() > config.banMaxEntries) {
             rejectedLoads++;
-            log.warn("云端精确封禁 " + exactIn.size() + " 条 > 上限 "
+            log.warn("云端名单合计 " + incoming.size() + " 条 > 上限 "
                 + config.banMaxEntries + " 条，已拒绝整批加载（现有名单保持 "
                 + banned.size() + " 条不变）。"
                 + "注意：引擎每次建连都会线性扫描该名单，规模直接决定进服延迟，"
@@ -654,15 +669,23 @@ public final class BanListSync {
         return true;
     }
 
-    /** 统计 {@code combined} 中有多少条**不在** {@code managed} 里（用于日志）。 */
-    private int countCovered(Set<String> combined) {
-        int n = 0;
-        for (String s : combined) {
-            if (managed.contains(s)) {
-                n++;
+    private boolean refreshManaged() {
+        if (!config.banApplyToEngine || managed.isEmpty()) return true;
+        try {
+            Set<String> missing = engine.missingManaged(Collections.unmodifiableSet(managed));
+            if (!missing.isEmpty()) {
+                Set<String> remaining = new HashSet<>(managed);
+                remaining.removeAll(missing);
+                managed = remaining;
+                publishKnownVersion(null);
             }
+            return true;
+        } catch (RuntimeException | LinkageError unavailable) {
+            // An unavailable engine is not evidence that it discarded our entries.
+            publishKnownVersion(null);
+            failureCount++;
+            return false;
         }
-        return n;
     }
 
     /**
@@ -781,7 +804,7 @@ public final class BanListSync {
         for (String s : segmentManaged) {
             String seg = s.endsWith("/24") ? s.substring(0, s.length() - 3) : s;
             if (segmentIn.contains(seg)) {
-                stillManaged.add(s);
+                stillManaged.add(seg + "/24");
             }
         }
         stillManaged.addAll(newlyWritten);

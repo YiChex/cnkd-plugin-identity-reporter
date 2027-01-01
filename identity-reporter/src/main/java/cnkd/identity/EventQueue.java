@@ -82,6 +82,9 @@ public final class EventQueue {
      * <p><b>必须是非阻塞的</b>：本方法由游戏事件回调调用，
      * 因此只做一次 volatile 写 + 一次非阻塞许可放行——不加锁、不做 I/O。
      */
+    private volatile boolean stopping;
+    void stopWaiting() { stopping = true; requestFlush(); }
+
     public void requestFlush() {
         flushNow = true;
         // 同时唤醒可能正睡在空闲等待里的上传线程
@@ -175,6 +178,7 @@ public final class EventQueue {
         // 第 1 段：先看有没有现成数据，没有才等。
         // 顺序很重要：必须先查队列再等待，否则会「数据已在队列里却还睡满超时」。
         drainInto(b, max);
+        if (stopping) return b;
         if (b.isEmpty()) {
             if (!wakeup.tryAcquire(timeoutMs, TimeUnit.MILLISECONDS)) {
                 return b;   // 超时且无数据（调用方据此做周期性补传）
@@ -200,7 +204,13 @@ public final class EventQueue {
                 // 这个分片只作用于 linger 期间（最多 2 秒），
                 // 不影响空闲期「一次睡满」的低唤醒特性。
                 long sliceMs = Math.min(FLUSH_POLL_SLICE_MS, remainNs / 1_000_000L + 1);
-                wakeup.tryAcquire(sliceMs, TimeUnit.MILLISECONDS);
+                try {
+                    wakeup.tryAcquire(sliceMs, TimeUnit.MILLISECONDS);
+                } catch (InterruptedException shutdown) {
+                    // The queue no longer owns b. Return it to the consumer before exiting.
+                    Thread.currentThread().interrupt();
+                    break;
+                }
                 drainInto(b, max);
 
                 if (b.size() >= max

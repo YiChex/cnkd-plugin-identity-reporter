@@ -17,3 +17,5 @@ local.properties
 # Engine binaries are supplied by the matching CNKD NEXT release.
 libs/Server-All*.jar
 libs/server-plugin-api-*.jar
+# Local engine test state
+/libs/data/

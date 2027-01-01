@@ -169,7 +169,9 @@ public final class Uploader {
     /** 失败原因最大长度（防止超长响应体污染状态行）。 */
     private static final int FAILURE_REASON_MAX = 120;
 
+    final ServiceNotice notice;
     public Uploader(PluginConfig config, LocalBuffer buffer, LogSink log) {
+        this.notice = new ServiceNotice(config,log);
         this.config = config;
         this.buffer = buffer;
         this.log = log;
@@ -430,7 +432,7 @@ public final class Uploader {
     /**
      * 上报一批。失败时落盘缓冲。
      *
-     * @return true 表示成功（或已成功落盘待补传）
+     * @return 开启上传时只有所有条目均获确认才返回 true。关闭上传时返回本地落盘结果。
      */
     public boolean send(Payload payload) {
         if (payload == null || payload.isEmpty()) {
@@ -438,8 +440,7 @@ public final class Uploader {
         }
         if (!config.uploadEnabled || config.endpoint.isEmpty()) {
             // 未配置上报：仅落盘，保留数据
-            buffer.append(payload);
-            return true;
+            return buffer.stage(GSON.toJson(payload)) != null;
         }
 
         // ★ 按平台上限切分（见 splitByPlatformLimits 的说明）。
@@ -452,10 +453,8 @@ public final class Uploader {
         List<Payload> parts = splitByPlatformLimits(payload);
         boolean allOk = true;
         for (Payload part : parts) {
-            if (!sendOne(part)) {
-                allOk = false;
-                break;
-            }
+            if (!allOk) buffer.append(part);
+            else allOk = sendOne(part);
         }
         return allOk;
     }
@@ -527,267 +526,203 @@ public final class Uploader {
         return out;
     }
 
-    /** 上报单批。返回 true 表示服务端**确实接收**了数据。 */
+    /** Stage before the first request, including the active network call at shutdown. */
     private boolean sendOne(Payload payload) {
         String body = GSON.toJson(payload);
-        try {
-            PostResult r = post(body);
-            if (r.code >= 200 && r.code < 300) {
-                // ★★ 关键：HTTP 200 **不等于**数据被接收。
-                //
-                // 平台刻意用 200 表达「数据被拒」（见 ingest.service.ts 的注释：
-                // 若返回 4xx，插件会当作网络故障落盘重试，造成死循环）。
-                // 因此必须解析响应体，区分 accepted / partial / rejected。
-                //
-                // 修复前只看状态码 → rejected 被当成功 → 补传时删掉缓冲文件
-                // → **数据永久消失且无任何痕迹**。
-                Verdict v = verdictOf(r.body);
-                if (v == Verdict.REJECTED) {
-                    consecutiveFailures++;
-                    // ★ R13 P1-3：记失败（reason 用简短类别，不塞完整响应体）
-                    recordFailure("rejected: " + truncate(r.body));
-                    buffer.append(payload);
-                    log.error("服务端**拒收**本批（HTTP 200 但 status=rejected），"
-                        + "已落盘待补传。响应：" + truncate(r.body));
-                    return false;
-                }
-                if (v == Verdict.PARTIAL) {
-                    // 部分接收：**不重传**（已收的部分重传会产生重复），
-                    // 但必须告警 —— 否则「有记录被丢弃」完全不可见。
-                    consecutiveFailures = 0;
-                    // ★ R13 P1-3：部分接收**算成功**（数据已进平台，只是有跳过）
-                    recordSuccess();
-                    log.warn("服务端**部分接收**本批（有记录被跳过），"
-                        + "已接收部分不会重传。响应：" + truncate(r.body));
-                    return true;
-                }
-                consecutiveFailures = 0;
-                // ★ R13 P1-3：完全成功
-                recordSuccess();
-                return true;
-            }
-            if (r.code == 401 || r.code == 403) {
-                // 凭据错误：落盘 + 明确告警，但不重试风暴
-                //
-                // ★ 提示文案必须区分模式 —— 两种模式的失败原因完全不同：
-                //   HMAC：token 填错了（服主可自查）
-                //   TOFU：平台尚未支持 Ed25519 自动注册（服主**无法**自查，
-                //         必须由平台侧修复）—— 说成「检查 token」会把人引到错误方向
-                cnkd.identity.tofu.AuthStrategy a = this.auth;
-                if (a != null && a.mode() == cnkd.identity.tofu.AuthStrategy.Mode.TOFU) {
-                    log.error("上报被拒绝（HTTP " + r.code + "）：本插件当前为"
-                        + "「自动注册（TOFU）」模式，但平台侧尚未支持 Ed25519 自动注册。"
-                        + "这需要平台侧完成支持后才能工作，服主无需修改配置。"
-                        + "如需立即恢复上报，可在 config.json 填入已注册的 token。"
-                        + "响应：" + truncate(r.body));
-                } else {
-                    log.error("上报被拒绝（HTTP " + r.code + "）：请检查 serverId / token 是否正确");
-                }
-                // ★ R13 P1-3：凭据错误
-                recordFailure("HTTP " + r.code + "（凭据）");
-                buffer.append(payload);
-                return false;
-            }
-            if (r.code == 429 || r.code >= 500) {
-                // 限流 / 服务端错误：可重试
-                consecutiveFailures++;
-                // ★ R13 P1-3：暂时失败（可重试）
-                recordFailure("HTTP " + r.code + "（可重试）");
-                buffer.append(payload);
-                log.warn("上报暂时失败（HTTP " + r.code + "），已落盘待补传，连续失败 "
-                    + consecutiveFailures + " 次");
-                return false;
-            }
-            // 其他 4xx：请求本身有问题，落盘并告警
-            //
-            // ⚠️ 这里也递增 consecutiveFailures（修复前不递增）：
-            //    否则一个恒定返回 413 的批次**永远不会被隔离**
-            //    （quarantine 门槛是 `> 20`），且补传循环里的 `break`
-            //    会让**之后所有文件**永不补传（队头阻塞）。
-            consecutiveFailures++;
-            // ★ R13 P1-3：其它 4xx
-            recordFailure("HTTP " + r.code + "（请求问题）");
-            log.error("上报失败（HTTP " + r.code + "），已落盘。请检查服务端接口与配置。"
-                + "响应：" + truncate(r.body));
-            buffer.append(payload);
-            return false;
-        } catch (Exception e) {
-            consecutiveFailures++;
-            // ★ R13 P1-3：异常（网络/序列化等）
-            recordFailure(e.getClass().getSimpleName() + ": " + e.getMessage());
-            buffer.append(payload);
-            if (consecutiveFailures == 1 || consecutiveFailures % 10 == 0) {
-                log.warn("上报异常（连续 " + consecutiveFailures + " 次），已落盘待补传："
-                    + e.getClass().getSimpleName() + " " + e.getMessage());
-            }
+        Path staged = buffer.stage(body);
+        if (staged == null) {
+            recordFailure("local buffer");
             return false;
         }
+        Confirmation result = confirm(body);
+        if (result != Confirmation.RETRY) buffer.remove(staged);
+        return result == Confirmation.ACCEPTED;
     }
 
-    /** 服务端对一批数据的处置结论。 */
-    private enum Verdict {
-        /** 全部接收（或无法判定 —— 保守当作接收，避免无谓重传）。 */
-        ACCEPTED,
-        /** 部分接收（有记录被跳过）。 */
-        PARTIAL,
-        /** 整批拒收（格式/超限问题）。 */
-        REJECTED
-    }
+    private enum Verdict { ACCEPTED, PARTIAL, REJECTED, UNKNOWN }
 
-    /**
-     * 从响应体判断服务端的处置结论。
-     *
-     * <p>平台响应形如：
-     * <pre>
-     * {"ok":true,"data":{"status":"accepted|partial|rejected","skipped":N,
-     *                     "skipReasons":{...},"received":N,...}}
-     * </pre>
-     *
-     * <p><b>无法判定时一律当作 ACCEPTED</b> —— 保守方向很重要：
-     * 若把「响应体看不懂」当成失败，会让插件在服务端改了响应格式后
-     * **无限重传**（每次都被当失败 → 落盘 → 补传 → 再失败）。
-     * 宁可漏报一次拒收，也不要制造重传风暴。
-     */
     private Verdict verdictOf(String body) {
-        if (body == null || body.isEmpty()) {
-            return Verdict.ACCEPTED;
-        }
+        if (body == null || body.isBlank()) return Verdict.UNKNOWN;
         try {
             JsonObject root = JsonParser.parseString(body).getAsJsonObject();
-            JsonObject data = root.has("data") && root.get("data").isJsonObject()
-                ? root.getAsJsonObject("data") : root;
-            if (!data.has("status") || !data.get("status").isJsonPrimitive()) {
-                return Verdict.ACCEPTED;
+            if (root.has("ok") && (!root.getAsJsonPrimitive("ok").isBoolean() || !root.get("ok").getAsBoolean()))
+                return Verdict.UNKNOWN;
+            JsonObject data = root.has("data") ? root.getAsJsonObject("data") : root;
+            return Verdict.valueOf(data.get("status").getAsString().toUpperCase(java.util.Locale.ROOT));
+        } catch (RuntimeException invalid) { return Verdict.UNKNOWN; }
+    }
+
+    private enum Confirmation { ACCEPTED, REVIEWED, RETRY }
+    private final java.util.concurrent.atomic.AtomicLong reviewItems = new java.util.concurrent.atomic.AtomicLong();
+    public long reviewItems() { return reviewItems.get(); }
+
+    private Confirmation retry(String reason) {
+        consecutiveFailures++;
+        recordFailure(reason);
+        notice.failed("upload");
+        return Confirmation.RETRY;
+    }
+
+    private Confirmation confirm(String raw) {
+        try {
+            JsonObject batch = JsonParser.parseString(raw).getAsJsonObject();
+            PostResult r = post(raw);
+            if (r.code != 200) return retry("HTTP " + r.code);
+            Verdict verdict = verdictOf(r.body);
+            if (verdict == Verdict.UNKNOWN) return retry("unconfirmed");
+            JsonObject root = JsonParser.parseString(r.body).getAsJsonObject();
+            if (!root.has("ok") || !root.get("ok").getAsBoolean()) return retry("missing envelope");
+            JsonObject data = root.getAsJsonObject("data");
+            String id = batch.get("batchId").getAsString();
+            // The original v1 service did not echo batchId. Verify it whenever the field exists.
+            if (data.has("batchId") && (!data.getAsJsonPrimitive("batchId").isString() ||
+                !id.equals(data.get("batchId").getAsString()))) return retry("wrong batch");
+            if (data.has("duplicate") && !data.getAsJsonPrimitive("duplicate").isBoolean())
+                return retry("invalid duplicate marker");
+            if (data.has("serverKey") && (auth == null || auth.mode() == cnkd.identity.tofu.AuthStrategy.Mode.HMAC)
+                && !config.serverId.isEmpty() && !config.serverId.equals(data.get("serverKey").getAsString()))
+                return retry("wrong server");
+            int expected = batch.getAsJsonArray("observations").size() + batch.getAsJsonArray("matches").size();
+            int received = count(data,"received");
+            int skipped = count(data,"skipped");
+            if ((long)received + skipped != expected) return retry("wrong count");
+            if (verdict == Verdict.ACCEPTED && skipped == 0) {
+                if (data.has("skippedItems") && data.getAsJsonArray("skippedItems").size() != 0)
+                    return retry("unexpected skipped items");
+                if (data.has("skippedRanges") && data.getAsJsonArray("skippedRanges").size() != 0)
+                    return retry("unexpected skipped ranges");
+                consecutiveFailures = 0;
+                recordSuccess();
+                notice.success("upload");
+                return Confirmation.ACCEPTED;
             }
-            String status = data.get("status").getAsString();
-            if ("rejected".equalsIgnoreCase(status)) {
-                return Verdict.REJECTED;
-            }
-            if ("partial".equalsIgnoreCase(status)) {
-                return Verdict.PARTIAL;
-            }
-            return Verdict.ACCEPTED;
-        } catch (Throwable t) {
-            // 解析失败不影响判定（见方法注释的保守方向说明）
-            return Verdict.ACCEPTED;
+            if (skipped <= 0 || verdict != (received == 0 ? Verdict.REJECTED : Verdict.PARTIAL))
+                return retry("inconsistent status");
+            // Server-side validation failures are final. Save just the excluded items if known.
+            JsonObject review = batch.deepCopy();
+            if (data.has("skippedItems") || data.has("skippedRanges")) {
+                review.add("observations",new com.google.gson.JsonArray());
+                review.add("matches",new com.google.gson.JsonArray());
+                Set<String> seen = new java.util.HashSet<>();
+                for (String field : List.of("skippedItems","skippedRanges")) {
+                    if (!data.has(field)) continue;
+                    boolean range = field.equals("skippedRanges");
+                    for (var entry : data.getAsJsonArray(field)) {
+                        JsonObject item = entry.getAsJsonObject();
+                        String stream = item.get("stream").getAsString();
+                        if (!("observations".equals(stream) || "matches".equals(stream))) return retry("invalid skipped entries");
+                        int from = count(item,range ? "start" : "index");
+                        int size = range ? count(item,"count") : 1;
+                        var originals = batch.getAsJsonArray(stream);
+                        if (size <= 0 || size > originals.size()-from) return retry("invalid skipped entries");
+                        for (int index=from; index<from+size; index++) {
+                            if (!seen.add(stream+index)) return retry("invalid skipped entries");
+                            review.getAsJsonArray(stream).add(originals.get(index));
+                        }
+                    }
+                }
+                if (seen.size()!=skipped) return retry("invalid skipped entries");
+            } else review.addProperty("needsManualReconciliation",true);
+            buffer.review(GSON.toJson(review),id);
+            reviewItems.addAndGet(skipped);
+            recordFailure("review " + skipped);
+            consecutiveFailures = 0;
+            notice.success("upload");
+            return Confirmation.REVIEWED;
+        } catch (Exception e) {
+            return retry(e.getClass().getSimpleName());
         }
     }
 
-    private static String truncate(String s) {
-        if (s == null) {
-            return "";
-        }
-        String one = s.replace('\n', ' ').replace('\r', ' ');
-        return one.length() <= 300 ? one : one.substring(0, 300) + "…";
+    private static int count(JsonObject obj,String name) {
+        var n = obj.getAsJsonPrimitive(name);
+        if (!n.isNumber()) throw new IllegalArgumentException("count");
+        int value = Integer.parseInt(n.getAsString());
+        if (value < 0) throw new IllegalArgumentException("count");
+        return value;
     }
 
-    /**
-     * 补传本地缓冲。每次最多处理 maxFiles 个文件，避免长时间占用线程。
-     */
+    private final java.util.concurrent.atomic.AtomicLong malformedLines = new java.util.concurrent.atomic.AtomicLong();
+    public long malformedLines() { return malformedLines.get(); }
+
+    private static String replayBody(String raw) {
+        try {
+            JsonObject body = JsonParser.parseString(raw).getAsJsonObject();
+            var id = body.getAsJsonPrimitive("batchId");
+            if (id == null || !id.isString() || id.getAsString().isBlank()) return null;
+            if (!body.has("observations") && !body.has("matches")) return null;
+            boolean changed = false;
+            for (String stream : List.of("observations", "matches")) {
+                if (!body.has(stream)) {
+                    body.add(stream, new com.google.gson.JsonArray());
+                    changed = true;
+                } else if (!body.get(stream).isJsonArray()) return null;
+            }
+            return changed ? GSON.toJson(body) : raw;
+        } catch (RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    /** A temporary outage can never quarantine an entire day of unrelated records. */
     public void replayPending(int maxFiles) {
-        if (!config.uploadEnabled || config.endpoint.isEmpty()) {
-            return;
-        }
-        List<Path> files = buffer.pending();
+        if (!config.uploadEnabled || config.endpoint.isEmpty()) return;
         int handled = 0;
-        for (Path f : files) {
-            if (handled >= maxFiles) {
-                break;
-            }
-            // ★★ S-2 修复：区分「读取失败」与「空文件」
-            //
-            //   修复前：readLines 把两者都表达成空列表 → 循环一次都不进 →
-            //   allOk 保持 true → **删掉损坏文件并计为「已补传」**。
-            //   实测：非法 UTF-8 文件 → POSTs=0、文件被删、日志打印「已补传 1 个」。
-            //
-            //   现在：读取失败是一个**显式信号**，必须走「保留 + 告警」分支。
-            LocalBuffer.ReadResult read = buffer.readLines(f);
+        for (Path file : buffer.pending()) {
+            if (handled >= maxFiles) return;
+            LocalBuffer.ReadResult read = buffer.readLines(file);
             if (!read.ok) {
-                // 损坏文件：**不删、不计已补传**，保留在 pending 里让运维处理。
-                //
-                // ⚠️ 这里必须 `continue` 而**不是** `break`：
-                //   `break` 会造成**队头阻塞** —— 一个损坏文件卡在最前面，
-                //   后面所有正常文件永远得不到补传（那是比原缺陷更严重的问题）。
-                //
-                // ⚠️ 也不能走 quarantine：隔离会把文件移出 `pending()` 的 glob，
-                //   而本分支的意图是「保留现场，等人工处理」——
-                //   隔离留给「反复网络失败」那条路径（见下方 consecutiveFailures）。
-                warnCorruptOnce(f, read.error);
+                warnCorruptOnce(file, read.error);
                 continue;
             }
-            List<String> lines = read.lines;
-            boolean allOk = true;
-            for (String line : lines) {
-                if (line == null || line.trim().isEmpty()) {
-                    continue;
-                }
-                try {
-                    // ★★ 回填 serverId（P0 —— 见下方长注释）
-                    String body = backfillServerId(line);
-
-                    // ★★ S-3 修复：补传路径也必须切分
-                    //
-                    //   修复前是 `post(line)` —— **原样重发**。若缓冲行是
-                    //   修复前关停落盘写的**超限批次**（最多 2867 条观测），
-                    //   平台会整批拒收 → 重试 21 次 → quarantine 进 failed/
-                    //   → pending() 的 glob 不含子目录 → **永久遗弃**。
-                    //
-                    //   ⇒ 超限时切成多批分别 post。每批独立成败：
-                    //     一批被拒不会连累其它批（比整批被拒好得多）。
-                    List<String> bodies = splitBodyIfOversized(body);
-                    for (String one : bodies) {
-                        PostResult r = post(one);
-                        if (!(r.code >= 200 && r.code < 300)) {
-                            // ★ 修复前这里**不递增** consecutiveFailures，
-                            //   导致一个恒定返回 413 的批次永远不会被隔离
-                            //   （隔离门槛是 `> 20`），且下面的 `break` 会让
-                            //   **之后所有文件**永不补传（队头阻塞）。
-                            consecutiveFailures++;
-                            allOk = false;
-                            break;
-                        }
-                        // ★★ HTTP 200 **不等于**数据被接收 —— 平台刻意用 200
-                        //    表达「数据被拒」。这里必须同样判定，
-                        //    否则「被拒的批次」会被当作成功而**删掉缓冲文件**
-                        //    → 数据永久消失。这正是 F3 静默丢失链路的一环。
-                        Verdict v = verdictOf(r.body);
-                        if (v == Verdict.REJECTED) {
-                            consecutiveFailures++;
-                            log.error("补传被服务端**拒收**（HTTP 200 但 status=rejected），"
-                                + "文件保留待下次。响应：" + truncate(r.body));
-                            allOk = false;
-                            break;
-                        }
-                        if (v == Verdict.PARTIAL) {
-                            // 部分接收：不能重传（已收部分会产生重复），但要告警
-                            log.warn("补传被服务端**部分接收**（有记录被跳过）。响应："
-                                + truncate(r.body));
-                        }
+            List<String> remaining = new ArrayList<>();
+            boolean rewrite = false;
+            long malformed = 0;
+            try {
+                for (int row = 0; row < read.lines.size(); row++) {
+                    String raw = read.lines.get(row);
+                    if (raw.isBlank()) continue;
+                    String normalized = replayBody(raw);
+                    if (normalized == null) {
+                        // Preserve the exact source text. Commit the review copy before
+                        // removing the line. A failed retry sees the same review key.
+                        JsonObject rejected = new JsonObject();
+                        rejected.addProperty("reason", "unreadable-batch");
+                        rejected.addProperty("raw", raw);
+                        buffer.review(GSON.toJson(rejected), "local:" + file.getFileName() + ":" + row + ":" + raw);
+                        malformed++;
+                        rewrite = true;
+                        continue;
                     }
-                    if (!allOk) {
-                        break;               // 该文件已有批次失败 → 整个文件留待下次
-                    }
-                } catch (Exception e) {
-                    consecutiveFailures++;
-                    allOk = false;
-                    break;
+                    List<String> parts = splitBodyIfOversized(backfillServerId(normalized));
+                    remaining.addAll(parts);
+                    rewrite |= parts.size() != 1 || !raw.equals(parts.get(0));
                 }
+                // Freeze generated IDs and any legacy metadata before making a request.
+                if (rewrite) {
+                    buffer.keep(file, remaining);
+                    if (malformed > 0 && malformedLines.getAndAdd(malformed) == 0)
+                        log.warn("部分缓存行无法解析，已保存至 buffer/failed，请检查。其他批次继续补传。");
+                    if (remaining.isEmpty()) continue;
+                }
+            } catch (java.io.IOException error) {
+                warnCorruptOnce(file, "review or split commit");
+                continue;
             }
-            if (allOk) {
-                buffer.remove(f);
+            int consumed = 0;
+            while (consumed < remaining.size() && handled < maxFiles) {
+                if (confirm(remaining.get(consumed)) == Confirmation.RETRY) break;
+                consumed++;
                 handled++;
-            } else {
-                // 这个文件补传失败，留待下次；连续失败过多则隔离，避免卡住队列
-                if (consecutiveFailures > 20) {
-                    log.warn("缓冲文件反复失败，已隔离：" + f.getFileName());
-                    buffer.quarantine(f);
-                    handled++;
-                }
-                break;
             }
-        }
-        if (handled > 0) {
-            log.info("已补传 " + handled + " 个缓冲文件，剩余 " + buffer.pending().size() + " 个");
+            try {
+                if (consumed > 0 || remaining.isEmpty())
+                    buffer.keep(file,remaining.subList(consumed,remaining.size()));
+            } catch (java.io.IOException error) {
+                warnCorruptOnce(file,"local commit");
+                return;
+            }
+            if (consumed < remaining.size()) return;
         }
     }
 
@@ -954,7 +889,7 @@ public final class Uploader {
                 part.add("observations", slice);
                 part.add("matches", new com.google.gson.JsonArray());   // 本批不含对局
                 // 每批用独立 batchId，避免平台侧按 batchId 去重时误判为重复
-                part.addProperty("batchId", UUID.randomUUID().toString());
+                part.addProperty("batchId", stablePartId(body,"observations",i));
                 out.add(GSON.toJson(part));
             }
             // 对局分批
@@ -966,7 +901,7 @@ public final class Uploader {
                 }
                 part.add("matches", slice);
                 part.add("observations", new com.google.gson.JsonArray());
-                part.addProperty("batchId", UUID.randomUUID().toString());
+                part.addProperty("batchId", stablePartId(body,"matches",i));
                 out.add(GSON.toJson(part));
             }
 
@@ -980,6 +915,11 @@ public final class Uploader {
             log.warn("补传批次切分失败，按原样发送：" + t.getMessage());
             return java.util.Collections.singletonList(body);
         }
+    }
+
+    private static String stablePartId(String body, String stream, int offset) {
+        return UUID.nameUUIDFromBytes((stream + ":" + offset + ":" + body)
+            .getBytes(StandardCharsets.UTF_8)).toString();
     }
 
     /** 取 JSON 数组字段；不存在或类型不对时返回 null。 */
@@ -1021,7 +961,7 @@ public final class Uploader {
             }
         }
         corruptFiles.incrementAndGet();
-        log.error("缓冲文件**损坏且无法读取**，已保留原文件、**不计为已补传**，"
+        log.error("缓冲文件损坏或读写失败，已保留原文件，不计为已补传，"
             + "请人工检查（数据未被丢弃）：" + key + " —— " + error);
     }
 

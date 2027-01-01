@@ -63,6 +63,25 @@ import java.util.Set;
 final class LegacyBanEngine implements BanEngine {
 
     private final LogSink log;
+    private final Set<String> insertedExact = new HashSet<>();
+    private final Set<String> insertedSegments = new HashSet<>();
+
+    @Override
+    public Set<String> missingManaged(Set<String> expected) {
+        Administration admin = admin();
+        if (admin == null) throw new IllegalStateException("引擎未就绪");
+        return BanEngine.findMissing(expected, admin.getBannedIPs(), admin.bannedIP24,
+            insertedExact, insertedSegments, LegacyBanEngine::toEngineSegment);
+    }
+
+    // Only remove entries inserted by this adapter. Pre-existing local decisions survive.
+    private static boolean release(Seq<String> target, Set<String> owned, String key) {
+        if (key == null || target == null) return false;
+        if (!owned.contains(key)) return true;
+        target.remove(key);
+        owned.remove(key);
+        return true;
+    }
 
     /** 上一次写入引擎的段（平台格式），用于诊断与去重。 */
     private volatile Set<String> lastSegments = new HashSet<>();
@@ -124,7 +143,9 @@ final class LegacyBanEngine implements BanEngine {
             if (target.contains(ip)) {
                 return false;   // 已存在，不重复添加
             }
-            return target.add(ip);
+            if (!target.add(ip)) return false;
+            insertedExact.add(ip);
+            return true;
         } catch (Throwable t) {
             return false;
         }
@@ -138,7 +159,7 @@ final class LegacyBanEngine implements BanEngine {
                 return false;
             }
             Seq<String> target = admin.getBannedIPs();
-            return target != null && target.remove(ip);
+            return release(target, insertedExact, ip);
         } catch (Throwable t) {
             return false;
         }
@@ -162,7 +183,9 @@ final class LegacyBanEngine implements BanEngine {
             if (target.contains(native24)) {
                 return false;
             }
-            return target.add(native24);
+            if (!target.add(native24)) return false;
+            insertedSegments.add(native24);
+            return true;
         } catch (Throwable t) {
             return false;
         }
@@ -180,7 +203,7 @@ final class LegacyBanEngine implements BanEngine {
                 return false;
             }
             String native24 = toEngineSegment(ip24);
-            return native24 != null && target.remove(native24);
+            return release(target, insertedSegments, native24);
         } catch (Throwable t) {
             return false;
         }
@@ -217,17 +240,17 @@ final class LegacyBanEngine implements BanEngine {
                 }
                 return java.util.Collections.emptySet();
             }
-            Set<String> toAdd = new HashSet<>();
-            for (String ip : ips) {
-                if (ip != null && !ip.isEmpty() && !target.contains(ip)) {
-                    toAdd.add(ip);
-                }
-            }
+            Set<String> valid = new HashSet<>(ips);
+            valid.remove(null);
+            valid.remove("");
+            Set<String> toAdd = new HashSet<>(valid);
+            for (String value : target) toAdd.remove(value);
             if (!toAdd.isEmpty()) {
                 target.addAll(toAdd);
+                insertedExact.addAll(toAdd);
             }
             // ★ 返回**全部入参**（addAll 不会部分失败；已在列表里的也算「已在引擎」）
-            return new HashSet<>(ips);
+            return valid;
         } catch (Throwable t) {
             if (log != null) {
                 log.warn("旧版引擎批量封禁 IP 失败（**未写入**，下轮将重试）：" + t);
@@ -278,12 +301,12 @@ final class LegacyBanEngine implements BanEngine {
                     continue;              // 转换失败 → **不算已写入**，下轮重试
                 }
                 converted.add(seg);
-                if (!target.contains(native24)) {
-                    toAdd.add(native24);
-                }
+                toAdd.add(native24);
             }
+            for (String value : target) toAdd.remove(value);
             if (!toAdd.isEmpty()) {
                 target.addAll(toAdd);
+                insertedSegments.addAll(toAdd);
             }
             this.lastSegments = new HashSet<>(segments);
             if (skipped > 0 && log != null) {

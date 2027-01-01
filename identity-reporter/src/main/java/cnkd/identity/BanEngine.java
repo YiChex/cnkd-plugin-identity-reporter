@@ -97,6 +97,31 @@ public interface BanEngine {
      */
     java.util.Set<String> banIp24Bulk(java.util.Set<String> segments);
 
+    /** 仅在后台闲时核对引擎内容。未实现快照的第三方引擎保留原行为。 */
+    default java.util.Set<String> missingManaged(java.util.Set<String> expected) {
+        return java.util.Collections.emptySet();
+    }
+
+    /** 只遍历一次引擎列表，避免每条规则分别调用线性查找。 */
+    static java.util.Set<String> findMissing(java.util.Set<String> expected,
+            Iterable<String> exact, Iterable<String> segments,
+            java.util.Set<String> ownedExact, java.util.Set<String> ownedSegments,
+            java.util.function.Function<String,String> encode) {
+        java.util.Set<String> ips = new java.util.HashSet<>();
+        java.util.Set<String> nets = new java.util.HashSet<>();
+        for (String value : exact) ips.add(value);
+        for (String value : segments) nets.add(value);
+        java.util.Set<String> missing = new java.util.HashSet<>();
+        for (String item : expected) {
+            boolean present = BanList.hasSuffix(item)
+                ? nets.contains(encode.apply(BanList.stripSuffix(item))) : ips.contains(item);
+            if (!present) missing.add(item);
+        }
+        ownedExact.retainAll(ips);
+        ownedSegments.retainAll(nets);
+        return missing;
+    }
+
     /** 引擎侧当前精确 IP 封禁条数。 */
     int exactCount();
 

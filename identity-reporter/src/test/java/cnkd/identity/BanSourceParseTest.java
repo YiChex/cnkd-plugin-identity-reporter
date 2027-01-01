@@ -53,7 +53,7 @@ public final class BanSourceParseTest {
 
         // D. 边界
         testEmptyArraysAreLegitimateUnban();
-        testNullsInsideArrayAreSkipped();
+        testIncompleteSnapshotRejected();
         testDerivedEndpoint();
 
         System.out.println("\n=== 结果 ===");
@@ -219,16 +219,17 @@ public final class BanSourceParseTest {
         check("空数组：不是 unchanged 信号", !l.isUnchanged());
     }
 
-    /** 数组里的 null 元素应被跳过而不是让整批失败。 */
-    private static void testNullsInsideArrayAreSkipped() {
-        HttpBanSource src = newSource();
-        BanList l = src.parseList(
-            "{\"ok\":true,\"data\":{\"version\":\"1\",\"unchanged\":false,"
-                + "\"exact\":[\"1.1.1.1\",null,\"2.2.2.2\"],\"segment\":[null]},\"requestId\":\"r\"}");
-
-        check("数组内 null 被跳过（exact 剩 " + l.exact().size() + "）", l.exact().size() == 2);
-        check("数组内 null 未导致整批失败",
-            l.exact().contains("1.1.1.1") && l.exact().contains("2.2.2.2"));
+    private static void testIncompleteSnapshotRejected() {
+        check("空条目拒绝整批", throwsOn(platformBody("\"exact\":[null],\"segment\":[],",false)));
+        check("精确目标不可扩成网段", throwsOn(platformBody("\"exact\":[\"192.0.2.0/24\"],\"segment\":[],",false)));
+        check("网段必须从零开始", throwsOn(platformBody("\"exact\":[],\"segment\":[\"192.0.2.43\"],",false)));
+        check("无效地址", throwsOn("{\"ips\":[\"192.0.2.999\"]}"));
+        check("错误信封", throwsOn("{\"ok\":\"false\",\"data\":{\"ips\":[]}}"));
+        check("版本和内容矛盾", throwsOn("{\"version\":\"7\",\"unchanged\":true,\"ips\":[]}"));
+        check("IPv6 精确地址", newSource().parseList("{\"ips\":[\"2001:db8::1\"]}").size()==1);
+        check("缺少网段列表", throwsOn(platformBody("\"exact\":[],",false)));
+        check("缺少精确列表", throwsOn(platformBody("\"segment\":[],",false)));
+        check("截断的列表", throwsOn(platformBody("\"exact\":[],\"segment\":[],\"totalCount\":1,",false)));
     }
 
     /** banEndpoint 推导：必须匹配平台真实路由，且「不猜」。 */

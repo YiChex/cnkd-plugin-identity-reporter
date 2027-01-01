@@ -70,18 +70,15 @@ public final class UploadContractTest {
             verdict(uploader, "{\"ok\":true,\"data\":{\"status\":\"partial\","
                 + "\"received\":990,\"skipped\":10}}").equals("PARTIAL"));
 
-        // ---- 保守方向：看不懂就当作接收 ----
-        //
-        // 这很重要：若把「响应体看不懂」当失败，服务端一改响应格式
-        // 插件就会**无限重传**（失败→落盘→补传→再失败）。
-        check("★ 空响应体 → ACCEPTED（保守：不制造重传风暴）",
-            verdict(uploader, "").equals("ACCEPTED"));
-        check("★ 非 JSON → ACCEPTED（保守）",
-            verdict(uploader, "<html>502</html>").equals("ACCEPTED"));
-        check("★ 无 status 字段 → ACCEPTED（保守）",
-            verdict(uploader, "{\"ok\":true,\"data\":{\"received\":1}}").equals("ACCEPTED"));
-        check("★ status 为未知值 → ACCEPTED（保守）",
-            verdict(uploader, "{\"data\":{\"status\":\"weird\"}}").equals("ACCEPTED"));
+        // 维护页、空响应和未知业务状态都不能释放本地数据。
+        check("空响应体未确认", verdict(uploader, "").equals("UNKNOWN"));
+        check("非 JSON 未确认", verdict(uploader, "<html>502</html>").equals("UNKNOWN"));
+        check("缺失 status 未确认",
+            verdict(uploader, "{\"ok\":true,\"data\":{\"received\":1}}").equals("UNKNOWN"));
+        check("未知状态未确认",
+            verdict(uploader, "{\"data\":{\"status\":\"weird\"}}").equals("UNKNOWN"));
+        check("错误信封未确认",
+            verdict(uploader, "{\"ok\":false,\"data\":{\"status\":\"accepted\"}}").equals("UNKNOWN"));
 
         // ---- 顶层直接带 status 也要认（平台结构变化时的兼容）----
         check("★ status 在顶层也能识别（兼容）",

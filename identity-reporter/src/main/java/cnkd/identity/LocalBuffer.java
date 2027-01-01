@@ -15,9 +15,7 @@ import java.util.List;
  * 本地落盘缓冲。
  *
  * <p>上报失败时把批次写成文件，网络恢复后按时间顺序补传。
- * 有总量上限（{@code bufferMaxMb}），超限时<b>删最旧的</b>，绝不无限增长。
- *
- * <p>文件格式：一行一个批次（JSONL），便于追加与部分读取。
+ * <p>保留旧的每日 JSONL，新增数据一批一文件。达到上限时保留早先未确认的数据并计数。
  */
 public final class LocalBuffer {
 
@@ -40,21 +38,92 @@ public final class LocalBuffer {
         }
     }
 
-    /** 把一个批次追加到当前缓冲文件。 */
-    public synchronized void append(Object batchPayload) {
-        try {
-            enforceLimit();
-            Path file = dir.resolve(PREFIX + dayStamp() + SUFFIX);
-            String line = GSON.toJson(batchPayload) + System.lineSeparator();
-            Files.write(file,
-                line.getBytes(StandardCharsets.UTF_8),
-                Files.exists(file)
-                    ? java.nio.file.StandardOpenOption.APPEND
-                    : java.nio.file.StandardOpenOption.CREATE);
-        } catch (Exception e) {
-            // 落盘失败也不能影响游戏
-            log.error("写入本地缓冲失败（该批次将丢失）", e);
+    private long discarded;
+    private boolean warned;
+    private boolean scanWarned;
+    // One writer owns this directory. Reconcile external maintenance periodically
+    // and on restart, instead of enumerating every old batch for every new event.
+    private long occupied = -1;
+    private long scannedAt;
+
+    private void reconcileCapacity(int incoming) throws IOException {
+        long now = System.nanoTime();
+        long age = now - scannedAt;
+        if (occupied < 0 || age >= 30_000_000_000L
+                || (occupied + incoming > maxBytes && age >= 1_000_000_000L)) {
+            occupied = pendingBytes() + reviewBytes();
+            scannedAt = now;
         }
+    }
+
+    private void adjust(long delta) {
+        if (occupied >= 0) occupied += delta;
+    }
+
+    public synchronized void append(Object batchPayload) {
+        stage(GSON.toJson(batchPayload));
+    }
+
+    public synchronized long discardedBatches() { return discarded; }
+    synchronized Path stage(String raw) {
+        byte[] data = (raw + "\n").getBytes(StandardCharsets.UTF_8);
+        Path file = dir.resolve(PREFIX + System.currentTimeMillis() + "-" + java.util.UUID.randomUUID() + SUFFIX);
+        try {
+            Files.createDirectories(dir);
+            reconcileCapacity(data.length);
+            if (occupied + data.length > maxBytes) throw new IOException("capacity");
+            atomic(file,data);
+            adjust(data.length);
+            warned = false;
+            return file;
+        } catch (IOException e) {
+            discarded++;
+            if (!warned) log.error("上报缓存已满或无法写入，已保留原有未确认数据。");
+            warned = true;
+            return null;
+        }
+    }
+
+    synchronized void review(String raw, String id) throws IOException {
+        Path folder = Files.createDirectories(dir.resolve("failed"));
+        Path file = folder.resolve(java.util.UUID.nameUUIDFromBytes(id.getBytes(StandardCharsets.UTF_8)) + SUFFIX);
+        byte[] bytes = (raw+"\n").getBytes(StandardCharsets.UTF_8);
+        if (!Files.exists(file)) {
+            atomic(file,bytes);
+            adjust(bytes.length);
+        }
+        else if (!java.util.Arrays.equals(Files.readAllBytes(file),bytes))
+            throw new IOException("conflicting review content");
+    }
+
+    private long reviewBytes() throws IOException {
+        Path failed = dir.resolve("failed");
+        if (!Files.isDirectory(failed)) return 0;
+        long result = 0;
+        try (DirectoryStream<Path> paths = Files.newDirectoryStream(failed,"*"+SUFFIX)) {
+            for (Path p : paths) result += Files.size(p);
+        }
+        return result;
+    }
+
+    synchronized void keep(Path file, List<String> remaining) throws IOException {
+        long old = Files.size(file);
+        if (remaining.isEmpty()) {
+            Files.delete(file);
+            adjust(-old);
+        } else {
+            byte[] bytes = (String.join("\n",remaining)+"\n").getBytes(StandardCharsets.UTF_8);
+            atomic(file,bytes);
+            adjust(bytes.length - old);
+        }
+    }
+
+    private static void atomic(Path path, byte[] bytes) throws IOException {
+        Path temp = Files.createTempFile(path.getParent(),"batch-", ".part");
+        try {
+            Files.write(temp,bytes,java.nio.file.StandardOpenOption.SYNC);
+            Files.move(temp,path,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+        } finally { Files.deleteIfExists(temp); }
     }
 
     /** 列出待补传文件，按文件名（含日期）升序。 */
@@ -64,8 +133,10 @@ public final class LocalBuffer {
             for (Path p : ds) {
                 out.add(p);
             }
+            scanWarned = false;
         } catch (IOException e) {
-            log.error("扫描本地缓冲失败", e);
+            if (!scanWarned) log.error("扫描本地缓冲失败，保留未确认文件。");
+            scanWarned = true;
         }
         out.sort((a, b) -> a.getFileName().toString().compareTo(b.getFileName().toString()));
         return out;
@@ -104,8 +175,7 @@ public final class LocalBuffer {
             return ReadResult.success(lines);
         } catch (IOException e) {
             // ★ 与「空文件」明确区分：这是**失败**，调用方不得删除该文件
-            log.error("读取缓冲文件失败（文件保留，不视为已补传）："
-                + file.getFileName() + " —— " + e, e);
+            // Uploader emits a single actionable notice per damaged file.
             return ReadResult.failure(e.toString());
         }
     }
@@ -143,7 +213,7 @@ public final class LocalBuffer {
     /** 补传成功后删除文件。 */
     public synchronized void remove(Path file) {
         try {
-            Files.deleteIfExists(file);
+            if (Files.exists(file)) keep(file, java.util.Collections.emptyList());
         } catch (IOException e) {
             log.error("删除缓冲文件失败：" + file.getFileName(), e);
         }
@@ -156,55 +226,25 @@ public final class LocalBuffer {
             Files.createDirectories(failed);
             Files.move(file, failed.resolve(file.getFileName()),
                 StandardCopyOption.REPLACE_EXISTING);
+            occupied = -1;
         } catch (IOException e) {
             log.error("隔离缓冲文件失败：" + file.getFileName(), e);
         }
     }
 
-    public long totalBytes() {
+    private long pendingBytes() throws IOException {
         long sum = 0;
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, PREFIX + "*" + SUFFIX)) {
-            for (Path p : ds) {
-                sum += Files.size(p);
-            }
-        } catch (IOException ignored) {
-            // 统计失败不影响主流程
+            for (Path p : ds) sum += Files.size(p);
         }
         return sum;
     }
 
-    /** 超限时从最旧开始删，直到降到上限的 80%。 */
-    private void enforceLimit() {
-        List<Path> files = pending();
-        long total = 0;
-        for (Path p : files) {
-            try {
-                total += Files.size(p);
-            } catch (IOException ignored) {
-                // 单文件读大小失败，跳过
-            }
+    public synchronized long totalBytes() {
+        try {
+            return pendingBytes();
+        } catch (IOException ignored) {
+            return 0;
         }
-        if (total <= maxBytes) {
-            return;
-        }
-        long target = (long) (maxBytes * 0.8);
-        for (Path p : files) {
-            if (total <= target) {
-                break;
-            }
-            try {
-                long sz = Files.size(p);
-                Files.deleteIfExists(p);
-                total -= sz;
-                log.warn("本地缓冲超限，已删除最旧文件：" + p.getFileName());
-            } catch (IOException ignored) {
-                // 删除失败则继续尝试下一个
-            }
-        }
-    }
-
-    private static String dayStamp() {
-        return new java.text.SimpleDateFormat("yyyyMMdd", java.util.Locale.ROOT)
-            .format(new java.util.Date());
     }
 }
